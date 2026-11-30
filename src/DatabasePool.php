@@ -38,7 +38,7 @@ class DatabasePool
     public function get(): Database
     {
         if ($out = array_pop($this->free)) {
-            $this->inUse->attach($out);
+            $this->inUse[$out] = null;
             return $out;
         }
         if (count($this->inUse) >= $this->max) {
@@ -47,7 +47,7 @@ class DatabasePool
 
         $cDB = new Database($this->dsn, $this->username, $this->password, $this->options);
         $cDB->setDefaults();
-        $this->inUse->attach($cDB);
+        $this->inUse[$cDB] = null;
 
         return $cDB;
     }
@@ -58,10 +58,22 @@ class DatabasePool
      */
     public function put(Database $cDB): void
     {
-        if ($this->inUse->contains($cDB)) {
-            $this->inUse->detach($cDB);
-            $this->free[] = $cDB;
+        if (!isset($this->inUse[$cDB])) {
+            return;
         }
+
+        unset($this->inUse[$cDB]);
+        try {
+            // @phpstan-ignore booleanOr.rightAlwaysTrue (Rollback changes PDO's transaction state.)
+            if ($cDB->inTransaction() && (!$cDB->rollBack() || $cDB->inTransaction())) {
+                return;
+            }
+        } catch (\Throwable) {
+            // Discard the connection without masking a failure in the borrower.
+            return;
+        }
+
+        $this->free[] = $cDB;
     }
 
     /**

@@ -238,6 +238,35 @@ pool when a prepared statement encounters an active unbuffered query. Borrowed
 connections are returned when the statement cursor closes or the statement is
 destroyed.
 
+### Transactions
+
+Use `transactional()` to commit application changes and their audit records
+together. Both writes must use the connection passed to the callback and
+transactional tables such as InnoDB.
+
+```php
+$database->transactional(static function (Database $db) use ($jobId): void {
+    $db->prepare('UPDATE jobs SET status = :status WHERE id = :id')
+        ->execute(['status' => 'complete', 'id' => $jobId]);
+    $db->prepare('INSERT INTO job_audit (job_id, event) VALUES (:id, :event)')
+        ->execute(['id' => $jobId, 'event' => 'completed']);
+}, deadlockRetries: 2);
+```
+
+The method returns the callback's result after commit. Let failures propagate
+out of the callback so it can roll back. Keep transaction control and SQL that
+causes implicit commits, such as MySQL DDL, outside the callback.
+
+Retries default to zero. If enabled, an InnoDB deadlock can replay the entire
+callback, so keep external effects such as sending messages outside it. The
+method surfaces commit errors without replaying the callback.
+
+Manual PDO transactions remain available. Statements started inside a
+transaction surface errors without statement-level deadlock retries, reconnect,
+or pooled failover. For manual transactions, handle deadlocks at the transaction
+boundary and close unbuffered cursors before issuing another statement on the
+same connection.
+
 `DatabasePool::with()` provides scoped access to a pooled connection:
 
 ```php
@@ -259,6 +288,9 @@ $result = $pool->with(static function (Database $database): array {
     return $statement->fetchAllArray();
 });
 ```
+
+Returning a connection rolls back any open transaction. The pool discards
+connections it cannot clean up.
 
 ## Schema synchronization
 

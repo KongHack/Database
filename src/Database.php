@@ -6,8 +6,11 @@ use Exception;
 use GCWorld\Interfaces\Database\DatabaseInterface;
 use GCWorld\Interfaces\Database\DatabaseStatementInterface;
 use GCWorld\Database\Query\SelectBuilder;
+use InvalidArgumentException;
 use PDO;
 use PDOException;
+use RuntimeException;
+use Throwable;
 
 /**
  * Class Database
@@ -48,6 +51,7 @@ class Database extends PDO implements DatabaseInterface
     protected array $debugTiming = [];
     protected bool $trackPath            = false;
     protected DatabasePool $pool;
+    private bool $managingTransaction = false;
 
     /**
      * @param string            $dsn
@@ -254,6 +258,7 @@ class Database extends PDO implements DatabaseInterface
             $options  = [];
         }
 
+        $inTransaction = $this->inTransaction();
         try {
             /** @var DatabaseStatement $return */
             $return = parent::prepare($query, $options);
@@ -261,6 +266,9 @@ class Database extends PDO implements DatabaseInterface
             $this->deadlock_retries = 0;
             return $return;
         } catch (Exception $e) {
+            if ($inTransaction) {
+                throw $e;
+            }
             $msg = $e->getMessage();
             if (
                 $this->general_retries >= $this->general_retries_max
@@ -293,6 +301,10 @@ class Database extends PDO implements DatabaseInterface
      */
     public function reconnect(): void
     {
+        if ($this->managingTransaction || $this->inTransaction()) {
+            throw new RuntimeException('Cannot reconnect during a transaction');
+        }
+
         $this->__construct(
             $this->connection_details['dsn'],
             $this->connection_details['username'],
@@ -300,6 +312,73 @@ class Database extends PDO implements DatabaseInterface
             $this->connection_details['options'],
             $this->pool
         );
+    }
+
+    /**
+     * Run a callback and commit its writes on this connection.
+     *
+     * With retries enabled, the callback may be invoked more than once.
+     * Let database errors propagate and leave transaction boundaries to this method.
+     *
+     * @template T
+     * @param callable(self): T $callback
+     * @param int $deadlockRetries Number of additional attempts after an InnoDB deadlock.
+     * @return T
+     */
+    public function transactional(callable $callback, int $deadlockRetries = 0): mixed
+    {
+        if ($deadlockRetries < 0) {
+            throw new InvalidArgumentException('Deadlock retry count must be zero or greater');
+        }
+        if ($this->managingTransaction || $this->inTransaction()) {
+            throw new RuntimeException('Cannot nest a managed transaction');
+        }
+
+        $this->managingTransaction = true;
+        try {
+            for ($attempt = 0;; ++$attempt) {
+                if (!$this->beginTransaction()) {
+                    throw new RuntimeException('Could not begin transaction');
+                }
+
+                $committing = false;
+                try {
+                    $result = $callback($this);
+                    $committing = true;
+                    if (!$this->commit()) {
+                        throw new RuntimeException('Could not commit transaction');
+                    }
+                    return $result;
+                } catch (Throwable $failure) {
+                    try {
+                        if ($this->inTransaction() && !$this->rollBack()) {
+                            throw new RuntimeException('Rollback returned false');
+                        }
+                    } catch (Throwable $rollbackFailure) {
+                        throw new RuntimeException(
+                            'Transaction cleanup failed: ' . $rollbackFailure->getMessage(),
+                            0,
+                            $failure,
+                        );
+                    }
+
+                    // A commit error can leave the outcome unknown. Never replay it.
+                    if (
+                        $committing
+                        || $attempt >= $deadlockRetries
+                        || !$failure instanceof PDOException
+                        || ($failure->errorInfo[0] ?? null) !== '40001'
+                        || (int) ($failure->errorInfo[1] ?? 0) !== 1213
+                    ) {
+                        throw $failure;
+                    }
+
+                    usleep($this->deadlock_usleep);
+                }
+            }
+        } finally {
+            $this->managingTransaction = false;
+        }
     }
 
     /**

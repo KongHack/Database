@@ -4,6 +4,7 @@ namespace GCWorld\Database;
 
 use GCWorld\Interfaces\Database\DatabaseStatementInterface;
 use PDO;
+use Pdo\Mysql;
 use PDOException;
 use PDOStatement;
 use ReturnTypeWillChange;
@@ -73,11 +74,13 @@ class DatabaseStatement extends PDOStatement implements DatabaseStatementInterfa
      */
     public function execute(?array $params = null): bool
     {
+        $inTransaction = $this->dbh->inTransaction();
+
         // First attempt: run on the home connection
         try {
             return $this->executeInternal($params);
         } catch (PDOException $e) {
-            if (!$this->shouldFailover($e)) {
+            if ($inTransaction || !$this->shouldFailover($e)) {
                 throw $e;
             }
         }
@@ -90,7 +93,7 @@ class DatabaseStatement extends PDOStatement implements DatabaseStatementInterfa
 
             $stmt = $this->borrowedDB->prepare($sql, [
                 // Typically we want the inner query buffered to avoid yet another lock
-                PDO::MYSQL_ATTR_USE_BUFFERED_QUERY => true,
+                Mysql::ATTR_USE_BUFFERED_QUERY => true,
             ]);
 
             // Re-apply bound params
@@ -131,11 +134,16 @@ class DatabaseStatement extends PDOStatement implements DatabaseStatementInterfa
             $start = microtime(true);
         }
 
+        // InnoDB can end the entire transaction before reporting a deadlock.
+        $inTransaction = $this->dbh->inTransaction();
         while (true) {
             try {
                 $result = parent::execute($params);
                 break;
             } catch (PDOException $e) {
+                if ($inTransaction) {
+                    throw $e;
+                }
                 $msg = $e->getMessage();
 
                 if (stristr($msg, 'deadlock') !== false) {
