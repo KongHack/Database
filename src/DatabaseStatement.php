@@ -74,14 +74,19 @@ class DatabaseStatement extends PDOStatement implements DatabaseStatementInterfa
      */
     public function execute(?array $params = null): bool
     {
+        $this->dbh->assertManagedTransactionActive();
         $inTransaction = $this->dbh->inTransaction();
 
         // First attempt: run on the home connection
         try {
             return $this->executeInternal($params);
-        } catch (PDOException $e) {
-            if ($inTransaction || !$this->shouldFailover($e)) {
-                throw $e;
+        } catch (\Throwable $failure) {
+            if ($inTransaction) {
+                $this->dbh->recordTransactionFailure($failure);
+                throw $failure;
+            }
+            if (!$failure instanceof PDOException || !$this->shouldFailover($failure)) {
+                throw $failure;
             }
         }
 
@@ -139,6 +144,9 @@ class DatabaseStatement extends PDOStatement implements DatabaseStatementInterfa
         while (true) {
             try {
                 $result = parent::execute($params);
+                if ($result === false && $inTransaction) {
+                    $this->dbh->recordTransactionFailure($this->errorInfo());
+                }
                 break;
             } catch (PDOException $e) {
                 if ($inTransaction) {

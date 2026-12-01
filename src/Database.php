@@ -9,6 +9,7 @@ use GCWorld\Database\Query\SelectBuilder;
 use InvalidArgumentException;
 use PDO;
 use PDOException;
+use PDOStatement;
 use RuntimeException;
 use Throwable;
 
@@ -52,6 +53,7 @@ class Database extends PDO implements DatabaseInterface
     protected bool $trackPath            = false;
     protected DatabasePool $pool;
     private bool $managingTransaction = false;
+    private ?Throwable $transactionFailure = null;
 
     /**
      * @param string            $dsn
@@ -232,6 +234,40 @@ class Database extends PDO implements DatabaseInterface
         return $this;
     }
 
+    /** @return int|false */
+    #[\ReturnTypeWillChange]
+    public function exec(string $statement)
+    {
+        $this->assertManagedTransactionActive();
+        try {
+            $result = parent::exec($statement);
+        } catch (Throwable $failure) {
+            $this->recordTransactionFailure($failure);
+            throw $failure;
+        }
+        if ($result === false && $this->managingTransaction) {
+            $this->recordTransactionFailure($this->errorInfo());
+        }
+        return $result;
+    }
+
+    /** @return PDOStatement|false */
+    #[\ReturnTypeWillChange]
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs)
+    {
+        $this->assertManagedTransactionActive();
+        try {
+            $result = parent::query($query, $fetchMode, ...$fetchModeArgs);
+        } catch (Throwable $failure) {
+            $this->recordTransactionFailure($failure);
+            throw $failure;
+        }
+        if ($result === false && $this->managingTransaction) {
+            $this->recordTransactionFailure($this->errorInfo());
+        }
+        return $result;
+    }
+
     /**
      * @param string $query
      * @param array<int, mixed>|null $options
@@ -240,6 +276,8 @@ class Database extends PDO implements DatabaseInterface
      */
     public function prepare(string $query, ?array $options = null): DatabaseStatement|false
     {
+        $this->assertManagedTransactionActive();
+
         if ($this->trackPath) {
             $trace = debug_backtrace();
             if (count($trace) > 1) {
@@ -260,13 +298,17 @@ class Database extends PDO implements DatabaseInterface
 
         $inTransaction = $this->inTransaction();
         try {
-            /** @var DatabaseStatement $return */
+            /** @var DatabaseStatement|false $return */
             $return = parent::prepare($query, $options);
+            if ($return === false && $this->managingTransaction) {
+                $this->recordTransactionFailure($this->errorInfo());
+            }
             $this->general_retries  = 0;
             $this->deadlock_retries = 0;
             return $return;
-        } catch (Exception $e) {
-            if ($inTransaction) {
+        } catch (Throwable $e) {
+            $this->recordTransactionFailure($e);
+            if ($inTransaction || !$e instanceof Exception) {
                 throw $e;
             }
             $msg = $e->getMessage();
@@ -337,6 +379,7 @@ class Database extends PDO implements DatabaseInterface
         $this->managingTransaction = true;
         try {
             for ($attempt = 0;; ++$attempt) {
+                $this->transactionFailure = null;
                 if (!$this->beginTransaction()) {
                     throw new RuntimeException('Could not begin transaction');
                 }
@@ -344,6 +387,7 @@ class Database extends PDO implements DatabaseInterface
                 $committing = false;
                 try {
                     $result = $callback($this);
+                    $this->assertManagedTransactionActive();
                     $committing = true;
                     if (!$this->commit()) {
                         throw new RuntimeException('Could not commit transaction');
@@ -377,8 +421,43 @@ class Database extends PDO implements DatabaseInterface
                 }
             }
         } finally {
+            $this->transactionFailure = null;
             $this->managingTransaction = false;
         }
+    }
+
+    /** @internal */
+    public function assertManagedTransactionActive(): void
+    {
+        if (!$this->managingTransaction) {
+            return;
+        }
+        if ($this->transactionFailure !== null) {
+            throw $this->transactionFailure;
+        }
+        if (!$this->inTransaction()) {
+            throw new RuntimeException('Managed transaction ended before the callback completed');
+        }
+    }
+
+    /**
+     * PDO can still report an active transaction after the server rolls it back.
+     *
+     * @internal
+     * @param Throwable|array<int, mixed> $failure
+     */
+    public function recordTransactionFailure(Throwable|array $failure): void
+    {
+        if (!$this->managingTransaction || $this->transactionFailure !== null) {
+            return;
+        }
+        if ($failure instanceof Throwable) {
+            $this->transactionFailure = $failure;
+            return;
+        }
+        $exception = new PDOException((string) ($failure[2] ?? 'Database statement failed'));
+        $exception->errorInfo = $failure;
+        $this->transactionFailure = $exception;
     }
 
     /**

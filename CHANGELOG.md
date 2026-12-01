@@ -4,6 +4,18 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased](https://github.com/KongHack/Database/commits/master)
 
+### Added
+
+- Added managed transaction callbacks with opt-in retries of the entire
+  callback after an InnoDB deadlock.
+
+### Fixed
+
+- Rolled back unfinished transactions before reusing pooled connections.
+- Suppressed statement-level retries, reconnect, and connection failover
+  inside transactions.
+- Blocked subsequent statements and commit when a managed transaction fails,
+  even if the callback catches the first database error.
 
 
 ## [2.8.1](https://github.com/KongHack/Database/releases/tag/2.8.1)

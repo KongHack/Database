@@ -8,6 +8,7 @@ use GCWorld\Database\Database;
 use GCWorld\Database\DatabasePool;
 use PDO;
 use PDOException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -53,6 +54,92 @@ final class TransactionTest extends TestCase
 
         self::assertSame(1, $attempts);
         self::assertFalse($db->inTransaction());
+        self::assertSame([0, 0], $this->rowCounts($db));
+    }
+
+    /** @return iterable<string, array{\Closure(Database): mixed}> */
+    public static function failingStatements(): iterable
+    {
+        yield 'exec' => [static fn (Database $db) => $db->exec('INSERT INTO audit_log VALUES (NULL)')];
+        yield 'query' => [static fn (Database $db) => $db->query('INSERT INTO audit_log VALUES (NULL)')];
+        yield 'prepare' => [static fn (Database $db) => $db->prepare('SELECT missing_column FROM jobs')];
+        yield 'execute' => [static fn (Database $db) => $db->prepare('INSERT INTO audit_log VALUES (?)')->execute([null])];
+    }
+
+    #[DataProvider('failingStatements')]
+    public function testCaughtStatementFailurePreventsFurtherSqlAndCommit(callable $failingStatement): void
+    {
+        $db = $this->database();
+        $statement = $db->prepare('INSERT INTO audit_log VALUES (1)');
+        $original = null;
+
+        try {
+            $db->transactional(static function (Database $db) use ($failingStatement, $statement, &$original): void {
+                $db->exec('INSERT INTO jobs VALUES (1)');
+                try {
+                    $failingStatement($db);
+                    self::fail('Expected the statement to fail');
+                } catch (PDOException $failure) {
+                    $original = $failure;
+                }
+
+                $nextStatements = [
+                    static fn () => $db->exec('INSERT INTO audit_log VALUES (2)'),
+                    static fn () => $db->query('INSERT INTO audit_log VALUES (3)'),
+                    static fn () => $db->prepare('SELECT 1'),
+                    static fn () => $statement->execute(),
+                ];
+                foreach ($nextStatements as $nextStatement) {
+                    try {
+                        $nextStatement();
+                        self::fail('Expected further SQL to be rejected');
+                    } catch (PDOException $blocked) {
+                        self::assertSame($original, $blocked);
+                    }
+                }
+            });
+            self::fail('Expected commit to be rejected');
+        } catch (PDOException $failure) {
+            self::assertSame($original, $failure);
+        }
+
+        self::assertSame([0, 0], $this->rowCounts($db));
+    }
+
+    public function testSilentStatementFailurePreventsCommit(): void
+    {
+        $db = $this->database();
+        $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_SILENT);
+
+        try {
+            $db->transactional(static function (Database $db): void {
+                $db->exec('INSERT INTO jobs VALUES (1)');
+                $statement = $db->prepare('INSERT INTO audit_log VALUES (?)');
+                self::assertFalse($statement->execute([null]));
+            });
+            self::fail('Expected commit to be rejected');
+        } catch (PDOException $failure) {
+            self::assertSame('23000', $failure->errorInfo[0] ?? null);
+        }
+
+        self::assertSame([0, 0], $this->rowCounts($db));
+    }
+
+    public function testRejectsSqlAfterUnderlyingTransactionEndsWithoutStatementError(): void
+    {
+        $db = $this->database();
+
+        try {
+            $db->transactional(static function (Database $db): void {
+                $db->exec('INSERT INTO jobs VALUES (1)');
+                $db->exec('ROLLBACK');
+                $db->exec('INSERT INTO audit_log VALUES (1)');
+            });
+            self::fail('Expected the ended transaction to be rejected');
+        } catch (RuntimeException $failure) {
+            self::assertSame('Managed transaction ended before the callback completed', $failure->getMessage());
+        }
+
         self::assertSame([0, 0], $this->rowCounts($db));
     }
 

@@ -253,9 +253,10 @@ $database->transactional(static function (Database $db) use ($jobId): void {
 }, deadlockRetries: 2);
 ```
 
-The method returns the callback's result after commit. Let failures propagate
-out of the callback so it can roll back. Keep transaction control and SQL that
-causes implicit commits, such as MySQL DDL, outside the callback.
+The method returns the callback's result after commit. A database statement
+failure ends the attempt. Even if the callback catches it, further statements
+and commit are rejected. Keep transaction control and SQL that causes implicit
+commits, such as MySQL DDL, outside the callback.
 
 Retries default to zero. If enabled, an InnoDB deadlock can replay the entire
 callback, so keep external effects such as sending messages outside it. The
