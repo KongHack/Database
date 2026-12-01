@@ -4,6 +4,9 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased](https://github.com/KongHack/Database/commits/master)
 
+
+## [2.8.2](https://github.com/KongHack/Database/releases/tag/2.8.2)
+
 ### Added
 
 - Added managed transaction callbacks with opt-in retries of the entire
