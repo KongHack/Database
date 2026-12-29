@@ -94,26 +94,45 @@ class Database extends PDO implements DatabaseInterface
      * @return void
      * @throws Exception
      */
-    protected function doConnect(string $dsn, ?string $username, ?string $password, ?array $options): void
-    {
-        try {
-            parent::__construct($dsn, $username, $password, $options);
-            $this->connect_retries = 0;
-        } catch (Exception $e) {
-            if ($this->connect_retries >= $this->connect_retries_max) {
-                throw $e;
-            }
+    protected function doConnect(
+        #[\SensitiveParameter] string $dsn,
+        #[\SensitiveParameter] ?string $username,
+        #[\SensitiveParameter] ?string $password,
+        #[\SensitiveParameter] ?array $options
+    ): void {
+        $this->connect_retries = 0;
+        while (true) {
+            try {
+                $this->openConnection($dsn, $username, $password, $options);
+                $this->connect_retries = 0;
 
-            $msg = $e->getMessage();
-            foreach (self::RECONNECT_STRINGS as $string) {
-                if (stripos($msg, $string) !== false) {
-                    ++$this->connect_retries;
-                    usleep(250);
-                    $this->doConnect($dsn, $username, $password, $options);
-                    return;
+                return;
+            } catch (Exception $failure) {
+                if ($this->connect_retries >= $this->connect_retries_max) {
+                    throw $failure;
                 }
+
+                foreach (self::RECONNECT_STRINGS as $string) {
+                    if (stripos($failure->getMessage(), $string) !== false) {
+                        ++$this->connect_retries;
+                        usleep(250);
+                        continue 2;
+                    }
+                }
+
+                throw $failure;
             }
         }
+    }
+
+    /** @param array<int, mixed>|null $options */
+    protected function openConnection(
+        #[\SensitiveParameter] string $dsn,
+        #[\SensitiveParameter] ?string $username,
+        #[\SensitiveParameter] ?string $password,
+        #[\SensitiveParameter] ?array $options
+    ): void {
+        parent::__construct($dsn, $username, $password, $options);
     }
 
     /**

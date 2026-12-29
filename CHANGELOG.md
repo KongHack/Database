@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 ## [Unreleased](https://github.com/KongHack/Database/commits/master)
 
 
+
+## [2.8.4](https://github.com/KongHack/Database/releases/tag/2.8.4)
+- Propagate the original connection error when initialization fails or retries run out.
+
+
+
 ## [2.8.3](https://github.com/KongHack/Database/releases/tag/2.8.3)
 - Update Dependencies
 
